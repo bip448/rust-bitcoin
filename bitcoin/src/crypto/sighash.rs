@@ -107,16 +107,27 @@ sha256t_tag! {
     pub struct TapSighashTag = hash_str("TapSighash");
 }
 
+sha256t_tag! {
+    pub struct TemplateHashTag = hash_str("TemplateHash");
+}
+
 hash_newtype! {
     /// Taproot-tagged hash with tag \"TapSighash\".
     ///
     /// This hash type is used for computing Taproot signature hash.
     pub struct TapSighash(sha256t::Hash<TapSighashTag>);
+
+    /// Bitcoin Inquisition/BIP446 tagged hash with tag \"TemplateHash\".
+    ///
+    /// This hash type is the 32-byte message pushed by `OP_TEMPLATEHASH`.
+    pub struct TemplateHash(sha256t::Hash<TemplateHashTag>);
 }
 
-hashes::impl_hex_for_newtype!(TapSighash);
+hashes::impl_hex_for_newtype!(TapSighash, TemplateHash);
 #[cfg(feature = "serde")]
-hashes::impl_serde_for_newtype!(TapSighash);
+hashes::impl_serde_for_newtype!(TapSighash, TemplateHash);
+
+impl_message_from_hash!(TemplateHash);
 
 impl TapSighash {
     /// Signs the sighash for a P2TR key-path spending transaction with the
@@ -147,6 +158,31 @@ impl TapSighash {
     ) -> taproot::Signature {
         let signature = keypair.raw_bip340_sign(self.as_ref());
         taproot::Signature { signature, sighash_type }
+    }
+}
+
+impl TemplateHash {
+    /// Signs this template hash for use with `OP_CHECKSIGFROMSTACK`.
+    ///
+    /// The returned BIP340 signature is the raw 64-byte Schnorr signature. Do not append a Taproot
+    /// sighash byte when placing it on the stack for `OP_CHECKSIGFROMSTACK`.
+    pub fn sign_checksigfromstack(
+        &self,
+        keypair: &UntweakedKeypair,
+    ) -> secp256k1::schnorr::Signature {
+        keypair.raw_bip340_sign(self.as_ref())
+    }
+
+    /// Signs this template hash for use with `OP_CHECKSIGFROMSTACK` using explicit aux randomness.
+    ///
+    /// The returned BIP340 signature is the raw 64-byte Schnorr signature. Do not append a Taproot
+    /// sighash byte when placing it on the stack for `OP_CHECKSIGFROMSTACK`.
+    pub fn sign_checksigfromstack_with_aux_randomness(
+        &self,
+        keypair: &UntweakedKeypair,
+        aux_rand: &[u8; 32],
+    ) -> secp256k1::schnorr::Signature {
+        keypair.raw_bip340_sign_with_aux_randomness(self.as_ref(), aux_rand)
     }
 }
 
@@ -433,16 +469,7 @@ impl<R: Borrow<Transaction>> SighashCache<R> {
         //      sha_annex (32): the SHA256 of (compact_size(size of annex) || annex), where annex
         //      includes the mandatory 0x50 prefix.
         if let Some(annex) = annex {
-            let mut enc = sha256::Hash::engine();
-            // Use an ad-hoc encoder to write to the hash engine, since annex has no
-            // true consensus encoding format.
-            let mut encoder = encoding::Encoder2::new(
-                encoding::CompactSizeEncoder::new(annex.0.len()),
-                encoding::BytesEncoder::without_length_prefix(annex.0),
-            );
-            io::drain_to_writer(&mut encoder, &mut enc)?;
-            let hash = sha256::Hash::from_engine(enc);
-            writer.write_all(&hash.to_byte_array())?;
+            writer.write_all(&sha256_annex(annex)?.to_byte_array())?;
         }
 
         // * Data about this output:
@@ -499,6 +526,50 @@ impl<R: Borrow<Transaction>> SighashCache<R> {
         .map_err(SigningDataError::unwrap_sighash)?;
         let inner = sha256t::Hash::<TapSighashTag>::from_engine(enc);
         Ok(TapSighash::from_byte_array(inner.to_byte_array()))
+    }
+
+    /// Encodes the BIP446 `OP_TEMPLATEHASH` data into a writer.
+    ///
+    /// The data encoded here is hashed with the [`TemplateHashTag`] tagged hash by
+    /// [`SighashCache::template_hash`]. It commits to transaction version, lock time, all input
+    /// sequences, all outputs, this input index, and this input's annex presence/hash. It does not
+    /// commit to prevouts, spent amounts, spent script pubkeys, scriptSigs, or other inputs'
+    /// annexes.
+    pub fn template_hash_encode_data_to<W: Write>(
+        &mut self,
+        mut writer: W,
+        input_index: usize,
+        annex: Option<Annex>,
+    ) -> Result<(), SigningDataError<transaction::InputsIndexError>> {
+        self.tx.borrow().tx_in(input_index).map_err(SigningDataError::sighash)?;
+
+        // Transaction data.
+        io::encode_to_writer(&self.tx.borrow().version, &mut writer)?;
+        io::encode_to_writer(&self.tx.borrow().lock_time, &mut writer)?;
+        writer.write_all(&self.common_cache().sequences.to_byte_array())?;
+        writer.write_all(&self.common_cache().outputs.to_byte_array())?;
+
+        // Data about this input.
+        writer.write_all(&[u8::from(annex.is_some())])?;
+        writer.write_all(&(input_index as u32).to_le_bytes())?;
+        if let Some(annex) = annex {
+            writer.write_all(&sha256_annex(annex)?.to_byte_array())?;
+        }
+
+        Ok(())
+    }
+
+    /// Computes the BIP446 `OP_TEMPLATEHASH` hash for the provided input.
+    pub fn template_hash(
+        &mut self,
+        input_index: usize,
+        annex: Option<Annex>,
+    ) -> Result<TemplateHash, transaction::InputsIndexError> {
+        let mut enc = sha256t::Hash::<TemplateHashTag>::engine();
+        self.template_hash_encode_data_to(&mut enc, input_index, annex)
+            .map_err(SigningDataError::unwrap_sighash)?;
+        let inner = sha256t::Hash::<TemplateHashTag>::from_engine(enc);
+        Ok(TemplateHash::from_byte_array(inner.to_byte_array()))
     }
 
     /// Computes the BIP-0341 sighash for a key spend.
@@ -945,6 +1016,17 @@ impl Encodable for Annex<'_> {
     }
 }
 
+fn sha256_annex(annex: Annex<'_>) -> Result<sha256::Hash, io::Error> {
+    let mut enc = sha256::Hash::engine();
+    // Use an ad-hoc encoder since annex has no true consensus encoding format.
+    let mut encoder = encoding::Encoder2::new(
+        encoding::CompactSizeEncoder::new(annex.0.len()),
+        encoding::BytesEncoder::without_length_prefix(annex.0),
+    );
+    io::drain_to_writer(&mut encoder, &mut enc)?;
+    Ok(sha256::Hash::from_engine(enc))
+}
+
 fn is_invalid_use_of_sighash_single(sighash: u32, input_index: usize, outputs_len: usize) -> bool {
     let ty = EcdsaSighashType::from_consensus(sighash);
     ty.is_single() && input_index >= outputs_len
@@ -1358,7 +1440,9 @@ mod tests {
     use super::*;
     use crate::consensus::deserialize;
     use crate::locktime::absolute;
+    use crate::opcodes::all::{OP_EQUAL, OP_TEMPLATEHASH};
     use crate::script::{ScriptPubKey, ScriptPubKeyBuf, TapScriptBuf, WitnessScriptBuf};
+    use crate::witness::WitnessExt as _;
     use crate::{hex, TxIn};
 
     extern crate serde_json;
@@ -1440,6 +1524,66 @@ mod tests {
         enc.input(&bytes);
         let hash = sha256t::Hash::<TapSighashTag>::from_engine(enc);
         assert_eq!(expected, hash.to_byte_array());
+    }
+
+    #[test]
+    fn template_hash_encode_lengths() {
+        let tx_bytes = hex::decode_to_vec("02000000000102c997a5e56e104102fa209c6a852dd90660a20b2d9c352423edce25857fcd37041500000000ffffffff169e1e83e930853391bc6f35f605c6754cfead57cf8387639d3b4096c54f18f40c00000000ffffffff01327906000000000016001482074bdf6ce32b071dd120a17cf99cbc01ad3080022320d1f1955b1327167cb7ae3dc39d52c277be39d75737b9cb80514ce6e825fd8eeace8721c050929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac00000000000").unwrap();
+        let tx: Transaction = deserialize(&tx_bytes).unwrap();
+
+        let mut cache = SighashCache::new(&tx);
+        let mut without_annex = Vec::new();
+        cache.template_hash_encode_data_to(&mut without_annex, 0, None).unwrap();
+        assert_eq!(without_annex.len(), 77);
+
+        let annex_bytes = hex!("5064617461");
+        let annex = Annex::new(&annex_bytes).unwrap();
+        let mut with_annex = Vec::new();
+        cache.template_hash_encode_data_to(&mut with_annex, 0, Some(annex)).unwrap();
+        assert_eq!(with_annex.len(), 109);
+    }
+
+    #[test]
+    fn bip446_template_hash_vectors() {
+        let data = include_str!("../../tests/data/bip446/basics.json");
+        let testdata = serde_json::from_str::<serde_json::Value>(data).unwrap();
+
+        for (case_index, t) in testdata.as_array().unwrap().iter().enumerate() {
+            let tx_hex = t.get("spending_tx").unwrap().as_str().unwrap();
+            let tx_bytes = hex::decode_to_vec(tx_hex).unwrap();
+            let tx: Transaction = deserialize(&tx_bytes).unwrap();
+            let input_index = t.get("input_index").unwrap().as_u64().unwrap() as usize;
+            let valid = t.get("valid").unwrap().as_bool().unwrap();
+            let comment = t.get("comment").unwrap().as_str().unwrap();
+
+            let expected = template_hash_from_bip446_witness(&tx, input_index);
+            let annex = tx.inputs[input_index]
+                .witness
+                .taproot_annex()
+                .map(|annex| Annex::new(annex).unwrap());
+            let mut cache = SighashCache::new(&tx);
+            let got = cache.template_hash(input_index, annex).unwrap();
+
+            assert_eq!(got == expected, valid, "case {case_index}: {comment}");
+        }
+    }
+
+    fn template_hash_from_bip446_witness(tx: &Transaction, input_index: usize) -> TemplateHash {
+        let leaf_script = tx.inputs[input_index]
+            .witness
+            .taproot_leaf_script()
+            .expect("taproot script spend")
+            .script;
+        let bytes = leaf_script.as_bytes();
+
+        assert_eq!(bytes.len(), 35);
+        assert_eq!(bytes[0], 0x20);
+        assert_eq!(bytes[33], OP_TEMPLATEHASH.to_u8());
+        assert_eq!(bytes[34], OP_EQUAL.to_u8());
+
+        let mut template_hash = [0u8; 32];
+        template_hash.copy_from_slice(&bytes[1..33]);
+        TemplateHash::from_byte_array(template_hash)
     }
 
     #[test]
@@ -1612,6 +1756,13 @@ mod tests {
         );
         assert_eq!(
             c.legacy_signature_hash(10, ScriptPubKey::new(), 0u32),
+            Err(InputsIndexError(IndexOutOfBoundsError {
+                index: 10,
+                length: 1
+            }))
+        );
+        assert_eq!(
+            c.template_hash(10, None),
             Err(InputsIndexError(IndexOutOfBoundsError {
                 index: 10,
                 length: 1
